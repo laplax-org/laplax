@@ -34,6 +34,39 @@ def input_target_split(batch: tuple[Array, Array]) -> Data:
     return {"input": batch[0], "target": batch[1]}
 
 
+def validate_data_transform(batch: Data | Any) -> Callable[[Any], Data]:
+    """Return the transform that converts a batch to ``{"input", "target"}``.
+
+    Args:
+        batch: Batch to validate and get a transform for.
+
+    Returns:
+        Function that converts batches to the standard Laplax data mapping.
+
+    Raises:
+        ValueError: If the batch type or structure is unsupported.
+    """
+    if isinstance(batch, (tuple, list)):
+        if len(batch) != 2:
+            msg = "Tuple batches must be `(input, target)` - received len != 2."
+            raise ValueError(msg)
+        return input_target_split
+
+    if isinstance(batch, dict):
+        if "input" not in batch or "target" not in batch:
+            msg = "Dict batches must contain keys `'input'` & `'target'`."
+            raise ValueError(msg)
+        return identity
+
+    msg = f"Unsupported batch type: {type(batch)}. Expect tuple or mapping."
+    raise ValueError(msg)
+
+
+def is_data_loader(data: Data | tuple | Iterable) -> bool:
+    """Return whether ``data`` should be treated as an iterable data loader."""
+    return isinstance(data, Iterable) and not isinstance(data, (tuple, dict, list))
+
+
 # ------------------------------------------------------------------------
 #  Reduction functions
 # ------------------------------------------------------------------------
@@ -400,3 +433,24 @@ def _(
     new_mv.output_transform = new_output_transform
 
     return new_mv
+
+
+def _is_data_loader(data: Data) -> bool:
+    """Check if the data is a data loader.
+
+    Returns:
+        True if data is a data loader, False otherwise.
+    """
+    return is_data_loader(data)
+
+
+def _validate_and_get_transform(data: Data) -> Callable:
+    """Get the appropriate transform for the data.
+
+    Args:
+        data: The data to get the transform for.
+
+    Returns:
+        The appropriate transform for the data.
+    """
+    return validate_data_transform(data)
