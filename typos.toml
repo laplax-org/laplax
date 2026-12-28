@@ -1,3 +1,6 @@
+[files]
+extend-exclude = ["laplax/curv/kfac/_vendor/"]
+
 [default.extend-words]
 cardinalis = "cardinalis"
 arange = "arange"

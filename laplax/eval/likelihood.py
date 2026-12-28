@@ -11,6 +11,7 @@ curvature approximations, including:
 - full
 - diagonal
 - low-rank
+- KFAC
 """
 
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from collections.abc import Callable
 import jax.numpy as jnp
 
 from laplax.curv.cov import CURVATURE_PRECISION_METHODS
+from laplax.curv.kfac.posterior import KFACPrecision, kfac_precision_logdet
 from laplax.curv.utils import LowRankTerms, concatenate_model_and_loss_fn
 from laplax.enums import CurvApprox, LossFn
 from laplax.types import (
@@ -248,7 +250,33 @@ def low_rank_marginal_log_likelihood(
     return lml
 
 
+def kfac_marginal_log_likelihood(
+    posterior_precision: KFACPrecision,
+    prior_arguments: PriorArguments,
+    full_fn: Callable,
+    params: Params,
+    data: Data,
+) -> Float:
+    """Use KFAC's log determinant with the existing joint-likelihood convention.
+
+    Returns:
+        The KFAC approximation to the marginal log-likelihood score.
+    """
+    log_joint = joint_log_likelihood(
+        full_fn=full_fn,
+        prior_arguments=prior_arguments,
+        params=params,
+        data=data,
+    )
+    return (
+        log_joint
+        + 0.5 * get_size(params) * jnp.log(2 * jnp.pi)
+        - 0.5 * kfac_precision_logdet(posterior_precision)
+    )
+
+
 CURVATURE_MARGINAL_LOG_LIKELIHOOD: dict[CurvatureKeyType, Callable] = {
+    CurvApprox.KFAC: kfac_marginal_log_likelihood,
     CurvApprox.FULL: full_marginal_log_likelihood,
     CurvApprox.DIAGONAL: diagonal_marginal_log_likelihood,
     CurvApprox.LANCZOS: low_rank_marginal_log_likelihood,
@@ -294,8 +322,13 @@ def marginal_log_likelihood(
     Returns:
         The marginal log-likelihood.
     """
+
+    # The loss helper calls positionally; the public model convention uses keywords.
+    def loss_model(input, params):
+        return model_fn(input=input, params=params)
+
     full_fn = concatenate_model_and_loss_fn(
-        model_fn,
+        loss_model,
         loss_fn,
         vmap_over_data=vmap_over_data,
     )

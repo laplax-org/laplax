@@ -97,7 +97,7 @@ addopts = ["--import-mode=importlib"]
 [tool.ruff]
 preview = true
 extend-include = ["*.ipynb"]
-exclude = [".git", "__pycache__"]
+exclude = [".git", "__pycache__", "laplax/curv/kfac/_vendor"]
 target-version = "py313"
 
 [tool.ruff.lint]

@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 import pytest_cases
 
-from laplax import util
+from laplax import api, curv, util
+from laplax.curv import cov
 from laplax.curv.cov import (
     CURVATURE_METHODS,
     CURVATURE_PRECISION_METHODS,
@@ -13,6 +14,7 @@ from laplax.curv.cov import (
     CURVATURE_TO_POSTERIOR_STATE,
 )
 from laplax.curv.full import full_prec_to_scale
+from laplax.enums import CurvApprox, LossFn
 
 from .cases.covariance import case_posterior_covariance
 
@@ -47,6 +49,45 @@ def invalid_prec():
 # --------------------------------------------------------------------------------------
 # Test cases
 # --------------------------------------------------------------------------------------
+
+
+def test_estimator_compatibility_aliases():
+    assert cov.estimate_curvature is cov.estimate_curvature_from_mv
+    assert curv.estimate_curvature is cov.estimate_curvature_from_mv
+    assert curv.estimate_curvature_from_mv is cov.estimate_curvature_from_mv
+    assert api.estimate_curvature is cov.estimate_curvature_from_mv
+    assert api.estimate_curvature_from_mv is cov.estimate_curvature_from_mv
+
+
+@pytest.mark.parametrize("kind", [CurvApprox.FULL, CurvApprox.DIAGONAL])
+def test_laplace_preserves_mvp_scaling(kind):
+    """The model-based API and the original MVP path must agree."""
+    params = jnp.array([0.3, -0.5])
+    data = {"input": jnp.array([[1.0, 2.0], [3.0, 1.0]]), "target": jnp.zeros((2, 1))}
+
+    def model(*, input, params):
+        return jnp.atleast_1d(input @ params)
+
+    mv = api.GGN(model, params, data, loss_fn=LossFn.MSE, factor=2 / 5)
+    expected = cov.estimate_curvature(kind, mv=mv, layout=params)
+    posterior_fn, actual = api.laplace(
+        model,
+        params,
+        data,
+        loss_fn=LossFn.MSE,
+        curv_type=kind,
+        num_curv_samples=2,
+        num_total_samples=5,
+        curv_mv_jit=True,
+    )
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
+
+    old_fn = cov.create_posterior_fn(kind, mv, layout=params)
+    old, new = old_fn({"prior_prec": 1.0}), posterior_fn({"prior_prec": 1.0})
+    for vector in jnp.eye(params.size):
+        np.testing.assert_allclose(
+            new.cov_mv(new.state)(vector), old.cov_mv(old.state)(vector), rtol=1e-6
+        )
 
 
 def test_prec_to_scale(prior_prec):

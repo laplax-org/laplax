@@ -53,13 +53,92 @@ For all curvature-vector products, the following methods are supported for appro
 
 ## Main computational scaffold
 
-This pipeline is controlled via the following three functions:
+Model-based estimation and estimation from an existing matrix-vector product
+have separate entry points:
 
-- `laplax.curv.estimate_curvature`: Estimates the curvature based on the provided type and curvature-vector-product.
+- `laplax.api.estimate_curvature_from_model` receives the model, parameters,
+  data, loss, and approximation choice. For KFAC it constructs the factors
+  directly; for the other methods it constructs a GGN MVP and calls the
+  MVP-based estimator.
+- `laplax.curv.estimate_curvature_from_mv` receives an existing curvature MVP
+  and builds a full, diagonal, low-rank, or registered custom representation.
+  `laplax.curv.estimate_curvature` remains a compatibility alias with the same
+  MVP-based signature. The old import from `laplax.api` also remains available.
+- `laplax.curv.set_posterior_fn` receives a completed curvature representation
+  and returns a function that maps prior arguments to a posterior.
+- `laplax.curv.create_posterior_fn` combines `estimate_curvature_from_mv`
+  and `set_posterior_fn`. It remains an MVP-based convenience function.
 
-- `laplax.curv.set_posterior_fn`: Takes an estimated curvature and returns a function that maps `prior_arguments` to the posterior.
+### KFAC through the model-based API
 
-- `laplax.curv.create_posterior_fn`: Combines the `estimate_curvature` and `set_posterior_fn`.
+KFAC currently supports squared-error GGN for dense MLPs without weight sharing,
+with separate matrix-weight and optional bias leaves. Supply one complete batch
+as a dictionary or an `(inputs, targets)` pair. Data loaders and other losses
+are not yet supported. The posterior currently supports a scalar Gaussian prior.
+
+**KFAC does not support dense layers inside `jax.lax.scan`**, even when each
+layer has separate parameter leaves. For a fixed number of layers, use a Python
+`for` loop over the layer parameters so JAX traces each layer separately.
+Before preparing the posterior, KFAC checks that every parameter leaf appears
+in exactly one curvature block. A `ValueError` lists the paths of any missing
+or repeated leaves.
+
+The model's final output must follow the convention selected by `vmap_over_data`:
+
+- `True` (default): supply a single-example model returning `(C,)` or a scalar
+  `()`. Laplax vectorizes it over examples.
+- `False`: supply an already-batched model returning `(N, C)`, with **batch
+  axis 0**. Scalar regression may return either `(N, 1)` or `(N,)`.
+
+Here `N` is the number of examples and `C` is the number of output components
+per example. The KFAC tracer expands batched scalar predictions from `(N,)` to
+`(N, 1)` before constructing the pullback, so stored predictions and pullback
+seeds consistently have shape `(N, C)`. This does not change the original model's
+return shape. Multi-output predictions must still have shape `(N, C)` after
+batching; other output shapes are not automatically flattened or transposed.
+Wrap a model returning `(C, N)` to return its transpose. Supported internal dense-layer arrays
+may have different batch axes: the tracer records and normalizes those axes.
+Examples must be processed independently, without interactions across the batch.
+
+Each layer block includes its weights and biases together, using an augmented
+activation with a constant component. Consequently, weight-bias cross terms are
+retained. Laplace-Torch's BackPACK backend instead uses separate weight and bias
+blocks; matching data and priors alone does not make these two approximations equal.
+
+The data curvature represents summed, unhalved squared error. To match a Gaussian
+likelihood with observation variance `noise_variance`, use the existing posterior
+data multiplier `sigma_squared=1 / (2 * noise_variance)` in `prior_arguments`.
+Despite its name, `sigma_squared` multiplies curvature in the current Laplax API.
+
+```python
+from laplax.api import laplace
+from laplax.enums import CurvApprox, LossFn
+
+posterior_fn, curvature = laplace(
+    model_fn,
+    params,
+    {"input": inputs, "target": targets},
+    loss_fn=LossFn.MSE,
+    curv_type=CurvApprox.KFAC,
+)
+posterior = posterior_fn({"prior_prec": 1.0})
+cov_mv = posterior.cov_mv(posterior.state)
+scale_mv = posterior.scale_mv(posterior.state)
+```
+
+These operators accept parameter-shaped PyTrees. KFAC's factor eigensystems
+are prepared once and reused when the prior changes. `curv_mv_jit` applies
+only to MVP-based estimators.
+
+KFAC already sums curvature over the complete batch. Leave `num_curv_samples`
+and `num_total_samples` at their defaults of 1, or set both to the batch size.
+Unequal or nonpositive counts raise a `ValueError` before tracing the model.
+
+### laplax.api.estimate_curvature_from_model
+::: laplax.api.estimate_curvature_from_model
+
+### laplax.curv.estimate_curvature_from_mv
+::: laplax.curv.estimate_curvature_from_mv
 
 ### laplax.curv.estimate_curvature
 ::: laplax.curv.estimate_curvature
