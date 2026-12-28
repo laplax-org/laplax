@@ -19,6 +19,12 @@ from laplax.curv.full import (
     full_posterior_state_to_scale,
     full_prec_to_posterior_state,
 )
+from laplax.curv.kfac.posterior import (
+    kfac_curvature_to_precision,
+    kfac_posterior_state_to_cov,
+    kfac_posterior_state_to_scale,
+    kfac_prec_to_posterior_state,
+)
 from laplax.curv.low_rank import (
     create_low_rank_curvature,
     low_rank_curvature_to_precision,
@@ -91,6 +97,14 @@ CURVATURE_STATE_TO_COV: dict[CurvatureKeyType, Callable] = {
 # -----------------------------------------------------------------------------
 
 
+# KFAC is constructed from a model, so it is absent from CURVATURE_METHODS.
+# Its completed representation uses the common posterior pipeline.
+CURVATURE_PRECISION_METHODS[CurvApprox.KFAC] = kfac_curvature_to_precision
+CURVATURE_TO_POSTERIOR_STATE[CurvApprox.KFAC] = kfac_prec_to_posterior_state
+CURVATURE_STATE_TO_COV[CurvApprox.KFAC] = kfac_posterior_state_to_cov
+CURVATURE_STATE_TO_SCALE[CurvApprox.KFAC] = kfac_posterior_state_to_scale
+
+
 @dataclass
 class Posterior:
     state: PosteriorState
@@ -98,36 +112,43 @@ class Posterior:
     scale_mv: Callable[[PosteriorState], Callable[[FlatParams], FlatParams]]
 
 
-def estimate_curvature(
+def estimate_curvature_from_mv(
     curv_type: CurvApprox | str,
     mv: CurvatureMV,
     layout: Layout | None = None,
     **kwargs: Kwargs,
 ) -> PyTree:
-    """Estimate the curvature based on the provided type.
+    """Estimate a curvature representation from a supplied MVP.
 
     Args:
-        curv_type: Type of curvature approximation (`CurvApprox.FULL`,
-            `CurvApprox.DIAGONAL`, `CurvApprox.LANCZOS`, `CurvApprox.LOBPCG`) or
-            corresponding string (`'full'`, `'diagonal'`, `'lanczos'`, `'lobpcg'`).
-        mv: Function representing the curvature-vector product.
-        layout: Defines the input layer format of the matrix-vector products. If None or
-            an integer, no flattening/unflattening is used.
-        **kwargs: Additional key-word arguments passed to the curvature estimation
-            function.
+        curv_type: Full, diagonal, low-rank, or registered custom approximation.
+        mv: Curvature-vector product in the layout's parameter ordering.
+        layout: Parameter PyTree or flat parameter count. None leaves the
+            vector layout unchanged.
+        **kwargs: Options passed to the selected curvature estimator.
 
     Returns:
-        The estimated curvature.
-    """
-    curv_estimate = CURVATURE_METHODS[curv_type](mv, layout=layout, **kwargs)
+        A full, diagonal, low-rank, or registered custom representation.
 
-    # Ignore lazy evaluation
-    curv_estimate = jax.tree.map(
+    Raises:
+        ValueError: If KFAC is requested without the model and data.
+    """
+    if curv_type == CurvApprox.KFAC:
+        msg = (
+            "KFAC requires model_fn, params, and data. "
+            "Use laplax.api.estimate_curvature_from_model or laplax.api.laplace."
+        )
+        raise ValueError(msg)
+
+    curv_estimate = CURVATURE_METHODS[curv_type](mv, layout=layout, **kwargs)
+    return jax.tree.map(
         lambda x: x.block_until_ready() if isinstance(x, jax.Array) else x,
         curv_estimate,
     )
 
-    return curv_estimate
+
+# Preserve existing imports and MVP-based calls.
+estimate_curvature = estimate_curvature_from_mv
 
 
 def set_posterior_fn(
@@ -140,9 +161,8 @@ def set_posterior_fn(
     """Set the posterior function based on the curvature estimate.
 
     Args:
-        curv_type: Type of curvature approximation (`CurvApprox.FULL`,
-            `CurvApprox.DIAGONAL`, `CurvApprox.LANCZOS`, `CurvApprox.LOBPCG`) or
-            corresponding string (`'full'`, `'diagonal'`, `'lanczos'`, `'lobpcg'`).
+        curv_type: Curvature approximation enum, corresponding string, or
+            registered custom name. KFAC expects a prepared KFACCurvature.
         curv_estimate: Estimated curvature.
         layout: Defines the input/output layout of the corresponding curvature-vector
             products. If `None` or an integer, no flattening/unflattening is used.
@@ -215,11 +235,14 @@ def create_posterior_fn(
 ) -> Callable:
     """Factory function to create the posterior function given a curvature type.
 
+    This convenience function estimates curvature from an MVP. For KFAC,
+    use laplax.api.laplace or pass prepared curvature to set_posterior_fn.
+
     This sets up the posterior function, which can then be initiated using
     `prior_arguments` by computing a specified curvature approximation and encoding the
     sequential computational order of:
 
-        1. `CURVATURE_PRIOR_METHODS`
+        1. `CURVATURE_PRECISION_METHODS`
         2. `CURVATURE_TO_POSTERIOR_STATE`
         3. `CURVATURE_STATE_TO_SCALE`
         4. `CURVATURE_STATE_TO_COV`
@@ -244,7 +267,9 @@ def create_posterior_fn(
             `posterior_state`.
     """
     # Retrieve the curvature estimator based on the provided type
-    curv_estimate = estimate_curvature(curv_type, mv=mv, layout=layout, **kwargs)
+    curv_estimate = estimate_curvature_from_mv(
+        curv_type, mv=mv, layout=layout, **kwargs
+    )
 
     # Set posterior fn based on curv_estimate
     posterior_fn = set_posterior_fn(curv_type, curv_estimate, layout=layout)

@@ -15,6 +15,7 @@ class CurvApprox(StrEnum):
     DIAGONAL = "diagonal"
     LANCZOS = "lanczos"
     LOBPCG = "lobpcg"
+    KFAC = "kfac"
 
 
 class LowRankMethod(StrEnum):

@@ -5,6 +5,8 @@ including curvature estimation, hyperparameter calibration, and predictive evalu
 
 Public entry points
 -------------------
+* :func:`estimate_curvature_from_model` - estimate GGN curvature from a model
+* :func:`estimate_curvature_from_mv` - estimate curvature from an existing MVP
 * :func:`laplace`     - fit curvature / posterior fn
 * :func:`calibration` - tune prior precision (or similar args)
 * :func:`evaluation`  - evaluate performance of calibrated model
@@ -20,8 +22,13 @@ import jax.numpy as jnp
 from loguru import logger
 
 # Laplax imports
-from laplax.curv.cov import Posterior, estimate_curvature, set_posterior_fn
+from laplax.curv.cov import (
+    Posterior,
+    estimate_curvature_from_mv,
+    set_posterior_fn,
+)
 from laplax.curv.ggn import create_ggn_mv_without_data
+from laplax.curv.kfac import create_kfac
 from laplax.enums import (
     CalibrationMethod,
     CalibrationObjective,
@@ -86,6 +93,9 @@ from laplax.util.loader import (
     input_target_split,
     reduce_add,
 )
+
+# Preserve `from laplax.api import estimate_curvature`.
+estimate_curvature = estimate_curvature_from_mv
 
 DEFAULT_KEY = jax.random.key(0)
 EMPTY_DICT = {}
@@ -611,69 +621,93 @@ def GGN(
     return mv_bound
 
 
-def laplace(
+def estimate_curvature_from_model(
     model_fn: ModelFn,
     params: Params,
     data: Data | Iterable,
     *,
     loss_fn: LossFn,
-    curv_type: CurvApprox,
+    curv_type: CurvApprox | str,
     num_curv_samples: Int = 1,
     num_total_samples: Int = 1,
     vmap_over_data: bool = True,
     curv_mv_jit: bool = False,
     **curv_kwargs: Kwargs,
-) -> tuple[Callable[[PriorArguments, Float], Posterior], PyTree]:
-    """Estimate curvature & obtain a Gaussian weight-space posterior.
+) -> PyTree:
+    """Estimate GGN curvature directly from a model and data.
 
-    This function computes a Laplace approximation to the posterior distribution over
-    neural network weights. It estimates the curvature of the loss landscape and
-    constructs a Gaussian approximation centered at the MAP estimate.
+    KFAC currently supports MSE and a single complete batch.
+    Dense layers inside `jax.lax.scan` are unsupported, even with separate
+    parameter leaves.
+    Other methods construct a GGN MVP and use the MVP estimator.
+    curv_mv_jit affects only the MVP-based methods.
 
     Args:
-        model_fn: The neural network forward pass function that takes input and
-            parameters.
-        params: The MAP estimate of the network parameters.
-        data: Either a single batch (tuple/dict) or a DataLoader-like iterable
-            containing the training data.
-        loss_fn: The supervised loss function to use (e.g., "mse" for regression).
-        curv_type: Type of curvature approximation to use (e.g., "ggn", "diag-ggn").
-        num_curv_samples: Number of Monte Carlo samples used to estimate the GGN, by
-            default 1.
-        num_total_samples: Total number of samples in the dataset, by default 1.
-        vmap_over_data: Whether the model expects a leading batch axis, by default True.
-        curv_mv_jit: Whether to jit the curvature matrix-vector product, by default
-            False.
-        **curv_kwargs: Additional arguments forwarded to the curvature estimation
-            function.
+        model_fn: Forward function accepting input= and params=.
+        params: MAP parameter PyTree. KFAC requires separate matrix-weight and
+            optional bias leaves for each supported dense layer.
+        data: A batch dictionary, an (inputs, targets) pair, or an iterable of
+            batches. KFAC currently requires one complete batch.
+        loss_fn: Output loss; KFAC currently accepts only LossFn.MSE or "mse".
+        curv_type: Curvature approximation enum or corresponding string.
+        num_curv_samples: Sample count in the curvature batch. Defaults to 1.
+            MVP-based methods scale curvature by num_curv_samples / num_total_samples.
+        num_total_samples: Total sample count. Defaults to 1. KFAC requires
+            both counts to be equal and positive because it uses the complete
+            batch without sample-count scaling.
+        vmap_over_data: If True, vectorize a single-datum model over the batch.
+            If False, model_fn already accepts the full batch.
+            For KFAC, single-datum outputs must have shape (C,) or be scalars ().
+            Already-batched outputs must have shape (N, C) or (N,), with batch
+            axis 0. Scalar predictions are normalized internally to (N, 1).
+        curv_mv_jit: Whether to jit the GGN MVP for MVP-based estimators.
+        **curv_kwargs: Options forwarded to the MVP estimator. KFAC currently
+            accepts no additional estimator options.
 
     Returns:
-        A tuple containing:
+        A representation accepted by set_posterior_fn.
 
-            - posterior_fn: Function that generates samples from the posterior given
-                prior arguments.
-            - curv_estimate: The estimated curvature in the chosen representation.
-
-    Notes:
-        The function supports different curvature approximations:
-
-        - Full GGN: Computes the full Generalized Gauss-Newton matrix
-        - Diagonal GGN: Approximates the GGN with its diagonal
-        - Low-rank GGN: Uses Lanczos or LOBPCG for efficient approximation
+    Raises:
+        ValueError: If KFAC receives unequal or nonpositive sample counts, an
+            unsupported loss, or a data loader, or if a parameter leaf is
+            missing from the KFAC blocks or repeated.
+        TypeError: If unsupported KFAC estimator options are provided.
     """
-    # Convert curv_type to enum
     curv_type_enum = _convert_to_enum(CurvApprox, curv_type)
 
-    # Calculate factor
-    factor = float(num_curv_samples) / float(num_total_samples)
-    logger.debug(
-        "Creating curvature MV - factor = {}/{} = {}",
-        num_curv_samples,
-        num_total_samples,
-        factor,
-    )
+    if curv_type_enum == CurvApprox.KFAC:
+        if num_curv_samples != num_total_samples or num_total_samples <= 0:
+            msg = (
+                "KFAC requires num_curv_samples and num_total_samples to be equal "
+                "and positive. Leave both at their defaults or set both to the "
+                "complete batch size."
+            )
+            raise ValueError(msg)
+        if loss_fn != LossFn.MSE:
+            msg = "KFAC currently supports loss_fn='mse' only."
+            raise ValueError(msg)
+        if _is_data_loader(data):
+            msg = "KFAC currently requires one complete batch, not a data loader."
+            raise ValueError(msg)
+        if curv_kwargs:
+            msg = f"Unsupported KFAC options: {', '.join(sorted(curv_kwargs))}."
+            raise TypeError(msg)
 
-    # Set GGN MV
+        # Reuse the API's existing dict / (inputs, targets) batch convention.
+        batch = _validate_and_get_transform(data)(data)
+        curv_estimate = create_kfac(
+            model_fn,
+            params,
+            batch["input"],
+            vmap_over_data=vmap_over_data,
+        )
+        return jax.tree.map(
+            lambda x: x.block_until_ready() if isinstance(x, jax.Array) else x,
+            curv_estimate,
+        )
+
+    # Preserve the existing sample-count multiplier for MVP-based methods.
+    factor = float(num_curv_samples) / float(num_total_samples)
     ggn_mv = GGN(
         model_fn,
         params,
@@ -685,24 +719,68 @@ def laplace(
     if curv_mv_jit:
         ggn_mv = jax.jit(ggn_mv)
 
-    # Curvature estimation
-    curv_estimate = estimate_curvature(
+    return estimate_curvature_from_mv(
         curv_type=curv_type_enum,
         mv=ggn_mv,
         layout=params,
         **curv_kwargs,
     )
-    logger.debug("Curvature estimated: {}", curv_type_enum)
 
-    # Posterior (Gaussian)
+
+def laplace(
+    model_fn: ModelFn,
+    params: Params,
+    data: Data | Iterable,
+    *,
+    loss_fn: LossFn,
+    curv_type: CurvApprox | str,
+    num_curv_samples: Int = 1,
+    num_total_samples: Int = 1,
+    vmap_over_data: bool = True,
+    curv_mv_jit: bool = False,
+    **curv_kwargs: Kwargs,
+) -> tuple[Callable[[PriorArguments, Float], Posterior], PyTree]:
+    """Estimate GGN curvature and prepare a Gaussian posterior factory.
+
+    KFAC uses the model directly on one complete batch. Leave num_curv_samples
+    and num_total_samples at their defaults or set both to the same positive
+    value. Other methods use a GGN MVP.
+    Estimation arguments follow estimate_curvature_from_model. The returned
+    posterior factory accepts prior_arguments and loss_scaling_factor, and
+    provides covariance and scale operators on parameter-shaped PyTrees.
+
+    KFAC does not support dense layers inside `jax.lax.scan`. It raises a
+    ValueError if any parameter leaf is missing from the blocks or repeated.
+    Use a Python `for` loop over the layer parameters for a fixed-depth MLP.
+
+    For KFAC, vmap_over_data=True expects (C,) or a scalar () per example.
+    With vmap_over_data=False, model_fn must return (N, C) or scalar predictions
+    (N,), with batch axis 0. Scalar predictions are normalized to (N, 1).
+    Internal dense-layer batch axes may differ and are normalized by the tracer.
+    Other final outputs are not automatically reshaped or transposed.
+
+    Returns:
+        The posterior factory and the prepared curvature representation.
+    """
+    curv_type_enum = _convert_to_enum(CurvApprox, curv_type)
+    curv_estimate = estimate_curvature_from_model(
+        model_fn,
+        params,
+        data,
+        loss_fn=loss_fn,
+        curv_type=curv_type_enum,
+        num_curv_samples=num_curv_samples,
+        num_total_samples=num_total_samples,
+        vmap_over_data=vmap_over_data,
+        curv_mv_jit=curv_mv_jit,
+        **curv_kwargs,
+    )
     posterior_fn = set_posterior_fn(
         curv_type=curv_type_enum,
         curv_estimate=curv_estimate,
         layout=params,
-        **curv_kwargs,
     )
     logger.debug("Posterior callable constructed.")
-
     return posterior_fn, curv_estimate
 
 
