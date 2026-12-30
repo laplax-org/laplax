@@ -21,6 +21,11 @@ from laplax.eval.pushforward import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _disable_x64():
+    jax.config.update("jax_enable_x64", False)
+
+
 def get_sinusoid_example(n_data=150, sigma_noise=0.3, batch_size=150):
     # create simple sinusoid data set
     X_train = (torch.rand(n_data) * 8).unsqueeze(-1)
