@@ -8,11 +8,17 @@ import numpy as np
 import pytest
 
 from laplax.util.loader import (
+    _is_data_loader,
+    _validate_and_get_transform,
     execute_with_data_loader,
+    identity,
+    input_target_split,
+    is_data_loader,
     reduce_add,
     reduce_concat,
     reduce_online_mean,
     reduce_sum,
+    validate_data_transform,
     wrap_function_with_data_loader,
 )
 
@@ -90,3 +96,56 @@ def test_reduce_functions_with_wrap_function(
     )
 
     np.testing.assert_allclose(result_execute, expected, rtol=1e-6, atol=5e-6)
+
+
+# ------------------------------------------------------------------------
+# Batch validation helpers
+# ------------------------------------------------------------------------
+
+_X = jnp.ones((3, 2))
+_Y = jnp.zeros((3, 1))
+
+
+@pytest.mark.parametrize(
+    ("batch", "expected"),
+    [
+        ((_X, _Y), input_target_split),
+        ([_X, _Y], input_target_split),
+        ({"input": _X, "target": _Y}, identity),
+    ],
+)
+def test_validate_data_transform_valid(batch, expected):
+    transform = validate_data_transform(batch)
+    assert transform is expected
+    data = transform(batch)
+    np.testing.assert_array_equal(data["input"], _X)
+    np.testing.assert_array_equal(data["target"], _Y)
+    assert _validate_and_get_transform(batch) is expected
+
+
+@pytest.mark.parametrize(
+    ("batch", "match"),
+    [
+        ((_X, _Y, _Y), "len != 2"),
+        ({"input": _X}, "must contain keys"),
+        (_X, "Unsupported batch type"),
+    ],
+)
+def test_validate_data_transform_invalid(batch, match):
+    with pytest.raises(ValueError, match=match):
+        validate_data_transform(batch)
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ((_X, _Y), False),
+        ([_X, _Y], False),
+        ({"input": _X, "target": _Y}, False),
+        (iter([(_X, _Y)]), True),
+        (range(3), True),
+    ],
+)
+def test_is_data_loader(data, expected):
+    assert is_data_loader(data) is expected
+    assert _is_data_loader(data) is expected
